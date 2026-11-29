@@ -1,14 +1,18 @@
 use anyhow::{bail, Context, Result};
 use chrono::{TimeZone, Utc};
 use clap::{Parser, Subcommand};
+use moneycoin::analytics::baselines::{
+    baselines, btc_buyhold_on_days, compare_to_btc_null, fmt_ts as fmt_day, parse_since,
+    sov_panel, sov_primitives, NullComparison,
+};
 use moneycoin::analytics::fund::{
     backtest_equal_weight, build_fund, load_all_series, FundConfig,
 };
+use moneycoin::analytics::money::rank_money_likeness_min_years;
+use moneycoin::analytics::regime::{classify, regime_series};
 use moneycoin::analytics::sov_momentum::{
     backtest_sov_momentum, current_book, SovMomentumConfig,
 };
-use moneycoin::analytics::regime::{classify, regime_series};
-use moneycoin::analytics::money::rank_money_likeness_min_years;
 use moneycoin::analytics::{compute_all, pack_metrics_rows, score_coin};
 use moneycoin::chart::{
     chart_dca, chart_drawdown, chart_fund_equity, chart_money_rank, chart_regime,
@@ -19,7 +23,10 @@ use moneycoin::fetch::Fetcher;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "moneycoin", about = "Crypto CAGR / drawdown / regime research engine")]
+#[command(
+    name = "moneycoin",
+    about = "SOV price/volume panel + BTC/gold baselines + drawdown/vol primitives. Strategies must beat BTC buy-and-hold."
+)]
 struct Cli {
     #[arg(long, default_value = "data/moneycoin.db", global = true)]
     db: String,
@@ -30,21 +37,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Seed curated coins + discover Binance USDT universe, then fetch deep daily history
+    /// Fetch deep daily history (prefer --sov)
     Fetch {
-        /// Also pull top-N Binance USDT bases (deep history)
         #[arg(long, default_value_t = 200)]
         top: usize,
-        /// Skip discovery (curated only, still includes Pearl via Gate)
         #[arg(long)]
         curated_only: bool,
-        /// Only money / privacy / commodity / pow curated set (multi-venue deep history)
+        /// Money / privacy / commodity / pow panel only (default path)
         #[arg(long)]
         sov: bool,
-        /// Use CoinGecko market-cap list instead of Binance (rate-limited, ~365d)
         #[arg(long)]
         coingecko: bool,
-        /// Only these symbols / coingecko ids
         #[arg(long)]
         coin: Vec<String>,
         #[arg(long, default_value_t = 200)]
@@ -52,36 +55,49 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         concurrency: usize,
     },
-    /// Show DB coverage
+    /// Raw DB coverage
     Status,
-    /// Persist derived daily metrics for all coins
+    /// (1) SOV price + volume panel coverage
+    Panel,
+    /// (2) BTC + gold baselines
+    Baselines {
+        /// e.g. 2020-01-01
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// (3) Drawdown / vol / CAGR primitives for the SOV panel
+    Primitives {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, default_value_t = 180)]
+        min_bars: usize,
+    },
+    /// Persist derived daily metrics
     Analyze {
         #[arg(long, default_value_t = 1.0)]
         dca: f64,
     },
-    /// Rank by Calmar / CAGR with contained drawdowns
+    /// Calmar table (still compared conceptually to BTC; use primitives for the sober view)
     Rank {
         #[arg(long, default_value_t = 1.0)]
         dca: f64,
         #[arg(long, default_value_t = 30)]
         limit: usize,
-        /// Minimum years of price history (filters short-lived junk)
         #[arg(long, default_value_t = 2.0)]
         min_years: f64,
-        /// Write ranking PNG
         #[arg(long)]
         chart: bool,
     },
-    /// Current regime (BUY/HOLD/SELL) for one or all coins
     Regime {
         #[arg(long)]
         coin: Option<String>,
         #[arg(long)]
         chart: bool,
     },
-    /// Build current fund book + optional backtest
-    Fund {
-        /// calmar = static Calmar leaders; sov-momentum = walk-forward SOV strategy
+    /// Optional experiments — always scored vs BTC buy-and-hold null
+    Experiment {
         #[arg(long, default_value = "sov-momentum")]
         strategy: String,
         #[arg(long, default_value_t = 5)]
@@ -95,11 +111,8 @@ enum Command {
         #[arg(long, default_value_t = 0.40)]
         vol_target: f64,
         #[arg(long)]
-        backtest: bool,
-        #[arg(long)]
         chart: bool,
     },
-    /// Export PNG charts (dca / volatility / drawdown / all)
     Chart {
         #[arg(long)]
         coin: String,
@@ -110,10 +123,15 @@ enum Command {
         #[arg(long)]
         out: Option<String>,
     },
-    /// One-shot: charts + rank + regimes + fund for the money set (incl. Pearl)
+    /// Panel + baselines + primitives (+ optional experiment vs BTC)
     Report {
+        #[arg(long)]
+        since: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         dca: f64,
+        /// Also run SovMomentum experiment vs BTC null
+        #[arg(long)]
+        experiment: bool,
     },
 }
 
@@ -158,11 +176,7 @@ async fn main() -> Result<()> {
             let (coins, prices, min_ts, max_ts) = db.stats_summary()?;
             println!("coins:  {coins}");
             println!("bars:   {prices}");
-            println!(
-                "range:  {} → {}",
-                fmt_ts(min_ts),
-                fmt_ts(max_ts)
-            );
+            println!("range:  {} → {}", fmt_ts(min_ts), fmt_ts(max_ts));
             for c in db.list_coins()? {
                 let n = db.price_count(c.id)?;
                 if n > 0 {
@@ -171,6 +185,74 @@ async fn main() -> Result<()> {
                         c.symbol, c.coingecko_id, n, c.category
                     );
                 }
+            }
+        }
+        Command::Panel => {
+            let db = Db::open(&cli.db)?;
+            let rows = sov_panel(&db)?;
+            println!(
+                "{:<8} {:<10} {:>6} {:>12} {:>12} {:>10} {:>10} {:>7}",
+                "SYM", "CAT", "BARS", "FROM", "TO", "AVG_VOL", "MED_VOL", "VOL%"
+            );
+            for r in &rows {
+                println!(
+                    "{:<8} {:<10} {:>6} {:>12} {:>12} {:>10.0} {:>10.0} {:>6.0}%",
+                    r.coin.symbol,
+                    r.coin.category,
+                    r.bars,
+                    fmt_day(r.start_ts),
+                    fmt_day(r.end_ts),
+                    r.avg_volume,
+                    r.median_volume,
+                    r.volume_coverage * 100.0
+                );
+            }
+            println!("\n{} SOV names with price history", rows.len());
+        }
+        Command::Baselines { since } => {
+            let db = Db::open(&cli.db)?;
+            let since_ts = since.as_deref().and_then(parse_since);
+            if let Some(ref s) = since {
+                if since_ts.is_none() {
+                    bail!("bad --since {s}; use YYYY-MM-DD");
+                }
+            }
+            println!("=== Baselines (null = BTC buy-and-hold) ===");
+            if let Some(t) = since_ts {
+                println!("window from {}\n", fmt_day(t));
+            }
+            print_primitives(&baselines(&db, since_ts)?);
+        }
+        Command::Primitives {
+            since,
+            limit,
+            min_bars,
+        } => {
+            let db = Db::open(&cli.db)?;
+            let since_ts = since.as_deref().and_then(parse_since);
+            if let Some(ref s) = since {
+                if since_ts.is_none() {
+                    bail!("bad --since {s}; use YYYY-MM-DD");
+                }
+            }
+            let rows = sov_primitives(&db, since_ts, min_bars)?;
+            println!("=== SOV primitives (sorted by Calmar) ===");
+            if let Some(t) = since_ts {
+                println!("window from {}\n", fmt_day(t));
+            }
+            print_primitives(&rows.into_iter().take(limit).collect::<Vec<_>>());
+            // Always print BTC null line if present in baselines
+            if let Some(btc) = baselines(&db, since_ts)?
+                .into_iter()
+                .find(|b| b.symbol == "BTC")
+            {
+                println!(
+                    "\nBTC null: CAGR {:.1}% | MaxDD {:.1}% | Vol {:.1}% | Calmar {:.2}",
+                    btc.cagr * 100.0,
+                    btc.max_drawdown * 100.0,
+                    btc.ann_vol * 100.0,
+                    btc.calmar
+                );
             }
         }
         Command::Analyze { dca } => {
@@ -211,18 +293,12 @@ async fn main() -> Result<()> {
                     s.coin.category
                 );
             }
-            // Always highlight Pearl if present
-            if let Some((i, s)) = scores
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.coin.symbol == "PEARL" || s.coin.coingecko_id == "pearl-2")
-            {
+            if let Some(btc) = scores.iter().find(|s| s.coin.symbol == "BTC") {
                 println!(
-                    "\nPearl: rank {} | CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | regime next via `regime --coin PEARL`",
-                    i + 1,
-                    s.cagr.price_cagr * 100.0,
-                    s.drawdown.max_drawdown * 100.0,
-                    s.cagr.calmar
+                    "\nBTC null @ rank: CAGR {:.1}% MaxDD {:.1}% Calmar {:.2}",
+                    btc.cagr.price_cagr * 100.0,
+                    btc.drawdown.max_drawdown * 100.0,
+                    btc.cagr.calmar
                 );
             }
             if chart {
@@ -239,7 +315,11 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("coin not found: {q}"))?;
                     vec![c]
                 }
-                None => db.list_coins()?,
+                None => db
+                    .list_coins()?
+                    .into_iter()
+                    .filter(|c| moneycoin::coins::is_sov_category(&c.category))
+                    .collect(),
             };
             println!(
                 "{:<8} {:<6} {:>10} {:>8} {:>8} {:>8} {}",
@@ -264,23 +344,24 @@ async fn main() -> Result<()> {
                 );
                 if chart {
                     let series = regime_series(&prices, 7);
-                    let path = chart_regime(&c.symbol, &series, default_chart_path("regime", &c.symbol))?;
+                    let path =
+                        chart_regime(&c.symbol, &series, default_chart_path("regime", &c.symbol))?;
                     println!("  → {}", path.display());
                 }
             }
         }
-        Command::Fund {
+        Command::Experiment {
             strategy,
             top,
             min_cagr,
             max_dd,
             lookback,
             vol_target,
-            backtest,
             chart,
         } => {
             let db = Db::open(&cli.db)?;
             let series = load_all_series(&db)?;
+            println!("=== EXPERIMENT (must beat BTC null to matter) ===\n");
             if strategy == "sov-momentum" || strategy == "sov" {
                 let cfg = SovMomentumConfig {
                     top_n: top,
@@ -289,48 +370,35 @@ async fn main() -> Result<()> {
                     ..SovMomentumConfig::default()
                 };
                 let snap = current_book(&series, &cfg);
-                println!("{}\n", snap.notes);
-                println!(
-                    "{:<8} {:>7} {:>8} {:>6}  cash={:.0}%",
-                    "SYM",
-                    "Wgt",
-                    "Mom/Vol",
-                    "ACT",
-                    snap.cash_weight * 100.0
-                );
+                println!("{}\ncash={:.0}%\n", snap.notes, snap.cash_weight * 100.0);
                 for m in &snap.members {
                     println!(
-                        "{:<8} {:>6.1}% {:>8.2} {:>6}",
+                        "  {} w={:.1}% mom/vol={:.2} {}",
                         m.symbol,
                         m.weight * 100.0,
                         m.mom_score,
                         m.action.as_str()
                     );
                 }
-                if snap.members.is_empty() {
-                    println!("(flat — cash)");
+                let Some(bt) = backtest_sov_momentum(&series, &cfg) else {
+                    bail!("insufficient history for sov-momentum");
+                };
+                println!(
+                    "\nRule: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x | cash-time {:.0}%",
+                    bt.cagr * 100.0,
+                    bt.max_drawdown * 100.0,
+                    bt.calmar,
+                    bt.final_equity,
+                    bt.time_in_cash * 100.0
+                );
+                let days: Vec<i64> = bt.equity.iter().map(|p| p.ts).collect();
+                let rule_eq: Vec<(i64, f64)> = bt.equity.iter().map(|p| (p.ts, p.equity)).collect();
+                print_null(&db, &days, &rule_eq)?;
+                if chart {
+                    let path = chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
+                    println!("wrote {}", path.display());
                 }
-                if backtest || chart {
-                    if let Some(bt) = backtest_sov_momentum(&series, &cfg) {
-                        println!(
-                            "\nWalk-forward: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x | cash-time {:.0}% | rebalances {}",
-                            bt.cagr * 100.0,
-                            bt.max_drawdown * 100.0,
-                            bt.calmar,
-                            bt.final_equity,
-                            bt.time_in_cash * 100.0,
-                            bt.rebalances
-                        );
-                        if chart {
-                            let path =
-                                chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
-                            println!("wrote {}", path.display());
-                        }
-                    } else {
-                        println!("Backtest: insufficient SOV history");
-                    }
-                }
-            } else {
+            } else if strategy == "calmar" {
                 let cfg = FundConfig {
                     top_n: top,
                     min_cagr,
@@ -339,44 +407,35 @@ async fn main() -> Result<()> {
                 };
                 let snap = build_fund(&db, &cfg)?;
                 println!("{}\n", snap.notes);
-                println!(
-                    "{:<8} {:>7} {:>8} {:>8} {:>8} {:>6} {:>7}",
-                    "SYM", "Wgt", "CAGR", "MaxDD", "Calmar", "ACT", "Score"
-                );
                 for m in &snap.members {
                     println!(
-                        "{:<8} {:>6.1}% {:>7.1}% {:>7.1}% {:>8.2} {:>6} {:>7.3}",
+                        "  {} w={:.1}% CAGR={:.1}% DD={:.1}% {}",
                         m.score.coin.symbol,
                         m.weight * 100.0,
                         m.score.cagr.price_cagr * 100.0,
                         m.score.drawdown.max_drawdown * 100.0,
-                        m.score.cagr.calmar,
-                        m.regime_action.as_str(),
-                        m.score.score
+                        m.regime_action.as_str()
                     );
                 }
+                let Some(bt) = backtest_equal_weight(&series, &cfg) else {
+                    bail!("insufficient history for calmar book");
+                };
                 println!(
-                    "\nBlend CAGR≈{:.1}% | worst member |DD|≈{:.1}%",
-                    snap.expected_cagr * 100.0,
-                    snap.expected_max_dd * 100.0
+                    "\nRule: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x",
+                    bt.cagr * 100.0,
+                    bt.max_drawdown * 100.0,
+                    bt.calmar,
+                    bt.final_equity
                 );
-                if backtest || chart {
-                    if let Some(bt) = backtest_equal_weight(&series, &cfg) {
-                        println!(
-                            "Backtest: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x",
-                            bt.cagr * 100.0,
-                            bt.max_drawdown * 100.0,
-                            bt.calmar,
-                            bt.final_equity
-                        );
-                        if chart {
-                            let path = chart_fund_equity(&bt.equity, "charts/fund_equity.png")?;
-                            println!("wrote {}", path.display());
-                        }
-                    } else {
-                        println!("Backtest: insufficient overlapping history");
-                    }
+                let days: Vec<i64> = bt.equity.iter().map(|p| p.ts).collect();
+                let rule_eq: Vec<(i64, f64)> = bt.equity.iter().map(|p| (p.ts, p.equity)).collect();
+                print_null(&db, &days, &rule_eq)?;
+                if chart {
+                    let path = chart_fund_equity(&bt.equity, "charts/fund_equity.png")?;
+                    println!("wrote {}", path.display());
                 }
+            } else {
+                bail!("unknown strategy {strategy}; try sov-momentum or calmar");
             }
         }
         Command::Chart {
@@ -426,63 +485,149 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::Report { dca } => {
+        Command::Report { since, dca, experiment } => {
             let db = Db::open(&cli.db)?;
-            // Focus set: money/privacy/commodity + Pearl + BTC
-            let focus = db.list_coins()?.into_iter().filter(|c| {
-                matches!(
-                    c.category.as_str(),
-                    "money" | "privacy" | "commodity"
-                ) || c.symbol == "PEARL"
-                    || c.symbol == "BTC"
-                    || c.symbol == "ETH"
-            });
-            for c in focus {
+            let since_ts = since.as_deref().and_then(parse_since);
+            if let Some(ref s) = since {
+                if since_ts.is_none() {
+                    bail!("bad --since {s}");
+                }
+            }
+
+            println!("======== 1) SOV PANEL ========");
+            let panel = sov_panel(&db)?;
+            println!("{} names\n", panel.len());
+            for r in panel.iter().take(20) {
+                println!(
+                    "  {:8} {:>5} bars  vol_cov {:>3.0}%  {} → {}",
+                    r.coin.symbol,
+                    r.bars,
+                    r.volume_coverage * 100.0,
+                    fmt_day(r.start_ts),
+                    fmt_day(r.end_ts)
+                );
+            }
+            if panel.len() > 20 {
+                println!("  …");
+            }
+
+            println!("\n======== 2) BTC + GOLD BASELINES ========");
+            print_primitives(&baselines(&db, since_ts)?);
+
+            println!("\n======== 3) SOV PRIMITIVES (vol / DD / CAGR) ========");
+            let prim = sov_primitives(&db, since_ts, 180)?;
+            print_primitives(&prim.iter().take(15).cloned().collect::<Vec<_>>());
+
+            // charts for BTC + gold + pearl
+            for sym in ["BTC", "PAXG", "XAUT", "ZEC", "XMR", "PEARL"] {
+                let Ok(Some(c)) = db.find_coin(sym) else {
+                    continue;
+                };
                 let prices = db.prices_for(c.id)?;
                 if prices.len() < 30 {
                     continue;
                 }
                 let m = compute_all(&prices, dca, 30);
-                chart_dca(&c.symbol, &m.dca, default_chart_path("dca", &c.symbol))?;
-                chart_volatility(&c.symbol, &m.vol, default_chart_path("volatility", &c.symbol))?;
-                chart_drawdown(
+                chart_drawdown(&c.symbol, &m.drawdown, default_chart_path("drawdown", &c.symbol))?;
+                chart_volatility(
                     &c.symbol,
-                    &m.drawdown,
-                    default_chart_path("drawdown", &c.symbol),
+                    &m.vol,
+                    default_chart_path("volatility", &c.symbol),
                 )?;
-                let reg = regime_series(&prices, 7);
-                chart_regime(&c.symbol, &reg, default_chart_path("regime", &c.symbol))?;
-                println!("charts: {}", c.symbol);
             }
-            let scores = rank_money_likeness_min_years(&db, dca, 2.0)?;
-            chart_money_rank(&scores, "charts/rank_calmar.png")?;
-            let series = load_all_series(&db)?;
-            let sm = SovMomentumConfig::default();
-            let snap = current_book(&series, &sm);
-            println!("\nSovMomentum book (cash={:.0}%):", snap.cash_weight * 100.0);
-            for m in &snap.members {
+            println!("\nwrote drawdown/vol charts for BTC, gold, ZEC, XMR, PEARL");
+
+            if experiment {
+                println!("\n======== 4) EXPERIMENT vs BTC NULL ========");
+                let series = load_all_series(&db)?;
+                let cfg = SovMomentumConfig::default();
+                if let Some(bt) = backtest_sov_momentum(&series, &cfg) {
+                    let days: Vec<i64> = bt.equity.iter().map(|p| p.ts).collect();
+                    let rule_eq: Vec<(i64, f64)> =
+                        bt.equity.iter().map(|p| (p.ts, p.equity)).collect();
+                    println!(
+                        "SovMomentum: CAGR {:.1}% MaxDD {:.1}%",
+                        bt.cagr * 100.0,
+                        bt.max_drawdown * 100.0
+                    );
+                    print_null(&db, &days, &rule_eq)?;
+                    chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
+                }
+            } else {
                 println!(
-                    "  {} w={:.0}% mom/vol={:.2} {}",
-                    m.symbol,
-                    m.weight * 100.0,
-                    m.mom_score,
-                    m.action.as_str()
+                    "\n(4) skipped — pass --experiment to run SovMomentum vs BTC null"
                 );
             }
-            if let Some(bt) = backtest_sov_momentum(&series, &sm) {
-                chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
-                println!(
-                    "SovMomentum CAGR {:.1}% MaxDD {:.1}% Calmar {:.2} cash-time {:.0}%",
-                    bt.cagr * 100.0,
-                    bt.max_drawdown * 100.0,
-                    bt.calmar,
-                    bt.time_in_cash * 100.0
-                );
-            }
-            println!("rank chart → charts/rank_calmar.png");
         }
     }
     Ok(())
+}
+
+fn print_primitives(rows: &[moneycoin::analytics::baselines::PrimitiveStats]) {
+    println!(
+        "{:<8} {:<10} {:>8} {:>8} {:>8} {:>8} {:>7} {:>6}",
+        "SYM", "CAT", "CAGR", "MaxDD", "Vol", "Calmar", "Years", "Final"
+    );
+    for s in rows {
+        println!(
+            "{:<8} {:<10} {:>7.1}% {:>7.1}% {:>7.1}% {:>8.2} {:>7.1} {:>5.2}x",
+            s.symbol,
+            s.category,
+            s.cagr * 100.0,
+            s.max_drawdown * 100.0,
+            s.ann_vol * 100.0,
+            s.calmar,
+            s.years,
+            s.final_multiple
+        );
+    }
+}
+
+fn print_null(db: &Db, days: &[i64], rule_eq: &[(i64, f64)]) -> Result<()> {
+    let Some(btc_eq) = btc_buyhold_on_days(db, days)? else {
+        println!("BTC null: unavailable");
+        return Ok(());
+    };
+    let Some(n) = compare_to_btc_null(rule_eq, &btc_eq) else {
+        println!("BTC null: could not align");
+        return Ok(());
+    };
+    print_null_comparison(&n);
+    Ok(())
+}
+
+fn print_null_comparison(n: &NullComparison) {
+    println!("\n--- vs BTC buy-and-hold null ({:.1}y overlap) ---", n.overlap_years);
+    println!(
+        "  Rule  CAGR {:>6.1}%  MaxDD {:>6.1}%  final {:.2}x",
+        n.rule_cagr * 100.0,
+        n.rule_max_dd * 100.0,
+        n.rule_final
+    );
+    println!(
+        "  BTC   CAGR {:>6.1}%  MaxDD {:>6.1}%  final {:.2}x",
+        n.btc_cagr * 100.0,
+        n.btc_max_dd * 100.0,
+        n.btc_final
+    );
+    println!(
+        "  Excess CAGR {:+.1}% | DD delta {:+.1}pp | beats CAGR? {} | beats DD? {} | beats Calmar? {}",
+        n.excess_cagr * 100.0,
+        n.dd_improvement * 100.0,
+        n.beats_btc_cagr,
+        n.beats_btc_dd,
+        n.beats_btc_calmar
+    );
+    let material = n.excess_cagr >= 0.05; // ≥5pp CAGR edge
+    if !n.beats_btc_cagr && !n.beats_btc_calmar {
+        println!("  VERDICT: fails null — treat as noise.");
+    } else if n.beats_btc_cagr && n.beats_btc_dd && material {
+        println!("  VERDICT: material beat of BTC on return + DD — still verify OOS / costs.");
+    } else if n.beats_btc_cagr && n.beats_btc_dd {
+        println!("  VERDICT: marginal beat — likely noise / regime artifact, not an edge.");
+    } else {
+        println!("  VERDICT: mixed — not a clean win over BTC.");
+    }
 }
 
 fn fmt_ts(ts: Option<i64>) -> String {

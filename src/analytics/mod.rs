@@ -1,5 +1,6 @@
 //! Derived primitives on top of raw price series.
 
+pub mod baselines;
 pub mod cagr;
 mod dca;
 mod drawdown;
