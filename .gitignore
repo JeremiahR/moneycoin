@@ -1,0 +1,7 @@
+/target/
+/data/*.db
+/data/*.db-*
+/charts/*.png
+.env
+.DS_Store
+*.swp
