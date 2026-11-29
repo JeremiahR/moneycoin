@@ -26,20 +26,23 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Seed curated coins + optionally discover top market-cap names, then fetch max history
+    /// Seed curated coins + discover Binance USDT universe, then fetch deep daily history
     Fetch {
-        /// Also pull top-N by CoinGecko market cap
-        #[arg(long, default_value_t = 100)]
+        /// Also pull top-N Binance USDT bases (deep history)
+        #[arg(long, default_value_t = 200)]
         top: usize,
-        /// Skip market-cap discovery (curated only)
+        /// Skip discovery (curated only, still includes Pearl via Gate)
         #[arg(long)]
         curated_only: bool,
+        /// Use CoinGecko market-cap list instead of Binance (rate-limited, ~365d)
+        #[arg(long)]
+        coingecko: bool,
         /// Only these symbols / coingecko ids
         #[arg(long)]
         coin: Vec<String>,
-        #[arg(long, default_value_t = 1500)]
+        #[arg(long, default_value_t = 200)]
         delay_ms: u64,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 4)]
         concurrency: usize,
     },
     /// Show DB coverage
@@ -108,6 +111,7 @@ async fn main() -> Result<()> {
         Command::Fetch {
             top,
             curated_only,
+            coingecko,
             coin,
             delay_ms,
             concurrency,
@@ -117,7 +121,11 @@ async fn main() -> Result<()> {
             if coin.is_empty() {
                 fetcher.seed_curated().await?;
                 if !curated_only {
-                    fetcher.discover_top(top).await?;
+                    if coingecko {
+                        fetcher.discover_top(top).await?;
+                    } else {
+                        fetcher.discover_binance_usdt(top).await?;
+                    }
                 }
                 fetcher.fetch_all_history(concurrency).await?;
             } else {

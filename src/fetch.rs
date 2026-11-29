@@ -1,5 +1,8 @@
-//! Async CoinGecko market-chart fetcher with polite rate limiting.
-//! Stores full available history (`days=max`) as daily USD bars.
+//! Async price ingest with deep history.
+//!
+//! Primary: Binance daily klines (free, multi-year).
+//! Pearl: Gate.io PEARL_USDT candlesticks.
+//! Optional: CoinGecko discovery / 365d fallback when not rate-limited.
 
 use crate::coins::{CoinDef, CURATED};
 use crate::db::{Db, PricePoint};
@@ -8,26 +11,43 @@ use futures::stream::{self, StreamExt};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+const BINANCE: &str = "https://api.binance.com";
+const GATE: &str = "https://api.gateio.ws/api/v4";
 const CG_BASE: &str = "https://api.coingecko.com/api/v3";
+
+#[derive(Debug, Deserialize)]
+struct BinanceSymbol {
+    #[allow(dead_code)]
+    symbol: String, // keep for serde
+    status: String,
+    base_asset: String,
+    quote_asset: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceExchangeInfo {
+    symbols: Vec<BinanceSymbol>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarketCoin {
+    id: String,
+    symbol: String, // keep for serde
+    name: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct MarketChart {
     prices: Vec<[f64; 2]>,
     market_caps: Option<Vec<[f64; 2]>>,
     total_volumes: Option<Vec<[f64; 2]>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MarketCoin {
-    id: String,
-    symbol: String,
-    name: String,
 }
 
 pub struct Fetcher {
@@ -58,18 +78,74 @@ impl Fetcher {
         Ok(())
     }
 
-    /// Discover top-N coins by market cap and upsert them.
+    /// Discover tradable Binance USDT spot pairs and upsert (deep history available).
+    pub async fn discover_binance_usdt(&self, limit: usize) -> Result<usize> {
+        let info: BinanceExchangeInfo = self
+            .client
+            .get(format!("{BINANCE}/api/v3/exchangeInfo"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let curated_sym: HashSet<String> = CURATED.iter().map(|c| c.symbol.to_string()).collect();
+        let mut pairs: Vec<_> = info
+            .symbols
+            .into_iter()
+            .filter(|s| {
+                s.quote_asset == "USDT" && s.status == "TRADING" && !s.base_asset.contains("UP")
+            })
+            .collect();
+        // Prefer curated symbols first
+        pairs.sort_by_key(|s| (!curated_sym.contains(&s.base_asset), s.base_asset.clone()));
+
+        let mut added = 0usize;
+        let db = self.db.lock().await;
+        for s in pairs {
+            if added >= limit {
+                break;
+            }
+            let base = s.base_asset;
+            if base == "USDT" {
+                continue;
+            }
+            let category = CURATED
+                .iter()
+                .find(|c| c.symbol == base)
+                .map(|c| c.category)
+                .unwrap_or("discovered");
+            let cg = CURATED
+                .iter()
+                .find(|c| c.symbol == base)
+                .map(|c| c.coingecko_id.to_string())
+                .unwrap_or_else(|| format!("binance-{}", base.to_lowercase()));
+            db.upsert_coin(&cg, &base, &base, category)?;
+            added += 1;
+        }
+        info!("discovered/upserted {added} Binance USDT bases");
+        Ok(added)
+    }
+
+    /// Legacy CoinGecko top-N discovery (optional; often rate-limited).
     pub async fn discover_top(&self, n: usize) -> Result<usize> {
+        match self.discover_top_inner(n).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                warn!("CoinGecko discover failed ({e:#}); using Binance universe");
+                self.discover_binance_usdt(n).await
+            }
+        }
+    }
+
+    async fn discover_top_inner(&self, n: usize) -> Result<usize> {
         let mut added = 0usize;
         let pages = ((n + 249) / 250).max(1);
         for page in 1..=pages {
             let url = format!(
                 "{CG_BASE}/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page={page}&sparkline=false"
             );
-            let coins: Vec<MarketCoin> = self
-                .get_json(&url)
-                .await
-                .with_context(|| format!("markets page {page}"))?;
+            let coins: Vec<MarketCoin> = self.get_json_cg(&url).await?;
             if coins.is_empty() {
                 break;
             }
@@ -92,7 +168,6 @@ impl Fetcher {
                 break;
             }
         }
-        info!("discovered/upserted {added} market-cap coins");
         Ok(added)
     }
 
@@ -120,17 +195,29 @@ impl Fetcher {
                 let pb = pb.clone();
                 async move {
                     pb.set_message(coin.symbol.clone());
-                    match fetch_one(&client, &coin.coingecko_id, delay).await {
+                    match fetch_coin_history(&client, &coin.symbol, &coin.coingecko_id, delay).await
+                    {
                         Ok(points) if points.is_empty() => {
                             warn!("{}: empty history", coin.symbol);
                         }
                         Ok(points) => {
                             let n = points.len();
+                            let first = points.first().map(|p| p.ts);
                             let guard = db.lock().await;
                             if let Err(e) = guard.insert_prices(coin.id, &points) {
                                 warn!("{} insert failed: {e:#}", coin.symbol);
                             } else {
-                                info!("{}: stored {n} daily bars", coin.symbol);
+                                info!(
+                                    "{}: stored {n} daily bars (from {})",
+                                    coin.symbol,
+                                    first
+                                        .map(|t| {
+                                            chrono::DateTime::from_timestamp(t, 0)
+                                                .map(|d| d.format("%Y-%m-%d").to_string())
+                                                .unwrap_or_default()
+                                        })
+                                        .unwrap_or_default()
+                                );
                             }
                         }
                         Err(e) => warn!("{} fetch failed: {e:#}", coin.symbol),
@@ -151,24 +238,22 @@ impl Fetcher {
                 let db = self.db.lock().await;
                 match def {
                     Some(d) => db.upsert_coin(d.coingecko_id, d.symbol, d.name, d.category)?,
-                    None => {
-                        // treat as coingecko id
-                        db.upsert_coin(sym, sym, sym, "other")?
-                    }
+                    None => db.upsert_coin(sym, sym, sym, "other")?,
                 }
             };
+            let symbol = def.map(|d| d.symbol.to_string()).unwrap_or_else(|| sym.to_uppercase());
             let cg = def
                 .map(|d| d.coingecko_id.to_string())
                 .unwrap_or_else(|| sym.clone());
-            let points = fetch_one(&self.client, &cg, self.delay_ms).await?;
+            let points = fetch_coin_history(&self.client, &symbol, &cg, self.delay_ms).await?;
             let db = self.db.lock().await;
             db.insert_prices(coin_id, &points)?;
-            info!("{sym}: {} bars", points.len());
+            info!("{symbol}: {} bars", points.len());
         }
         Ok(())
     }
 
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T> {
+    async fn get_json_cg<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T> {
         get_json_retry(&self.client, url, self.delay_ms).await
     }
 
@@ -184,10 +269,174 @@ fn resolve_coin(q: &str) -> Option<&'static CoinDef> {
         .find(|c| c.symbol == upper || c.coingecko_id.eq_ignore_ascii_case(q))
 }
 
-async fn fetch_one(client: &Client, coingecko_id: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {
-    let url = format!(
-        "{CG_BASE}/coins/{coingecko_id}/market_chart?vs_currency=usd&days=max&interval=daily"
-    );
+async fn fetch_coin_history(
+    client: &Client,
+    symbol: &str,
+    coingecko_id: &str,
+    delay_ms: u64,
+) -> Result<Vec<PricePoint>> {
+    let sym = symbol.to_uppercase();
+
+    // Pearl: Gate.io has the liquid PEARL_USDT book
+    if sym == "PEARL" || coingecko_id == "pearl-2" {
+        if let Ok(points) = gate_daily(client, "PEARL_USDT", delay_ms).await {
+            if !points.is_empty() {
+                return Ok(points);
+            }
+        }
+    }
+
+    // Binance deep history
+    let pair = format!("{sym}USDT");
+    if let Ok(points) = binance_daily(client, &pair, delay_ms).await {
+        if !points.is_empty() {
+            return Ok(points);
+        }
+    }
+
+    // Alternate quotes
+    for quote in ["USDT", "USD", "BTC", "FDUSD"] {
+        let pair = format!("{sym}{quote}");
+        if let Ok(mut points) = binance_daily(client, &pair, delay_ms).await {
+            if quote == "BTC" {
+                // leave as BTC-priced — skip; we want USD
+                continue;
+            }
+            if !points.is_empty() {
+                // USD* stables ~ USD
+                return Ok(std::mem::take(&mut points));
+            }
+        }
+    }
+
+    // CoinGecko 365d fallback
+    match coingecko_daily(client, coingecko_id, delay_ms).await {
+        Ok(points) if !points.is_empty() => Ok(points),
+        Ok(_) => Ok(vec![]),
+        Err(e) => {
+            warn!("{sym}: all sources failed, last cg err: {e:#}");
+            Ok(vec![])
+        }
+    }
+}
+
+async fn binance_daily(client: &Client, pair: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {
+    let mut out: Vec<PricePoint> = Vec::new();
+    // Start far enough back that first listed bar is included (BTC ~2017).
+    let mut start: i64 = 1_500_000_000_000; // 2017-07-14
+    loop {
+        let url = format!(
+            "{BINANCE}/api/v3/klines?symbol={pair}&interval=1d&limit=1000&startTime={start}"
+        );
+        let resp = client.get(&url).send().await?;
+        if resp.status().as_u16() == 400 {
+            bail!("binance invalid symbol {pair}");
+        }
+        if resp.status().as_u16() == 429 {
+            tokio::time::sleep(Duration::from_millis(delay_ms.max(5_000))).await;
+            continue;
+        }
+        let rows: Vec<Value> = resp.error_for_status()?.json().await?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut last_open = 0_i64;
+        for row in &rows {
+            let arr = row.as_array().context("kline row")?;
+            let open_ms = arr[0].as_i64().context("open time")?;
+            let close: f64 = arr[4]
+                .as_str()
+                .context("close")?
+                .parse()
+                .context("close parse")?;
+            let vol: f64 = arr[5].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let quote: f64 = arr[7].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let ts = open_ms / 1000;
+            if close > 0.0 {
+                out.push(PricePoint {
+                    ts,
+                    price_usd: close,
+                    market_cap: None,
+                    volume: Some(quote.max(vol)),
+                });
+            }
+            last_open = open_ms;
+        }
+        let next = last_open + 86_400_000;
+        if rows.len() < 1000 || next <= start {
+            break;
+        }
+        start = next;
+        tokio::time::sleep(Duration::from_millis(delay_ms.min(250))).await;
+    }
+    Ok(dedupe_days(out))
+}
+
+async fn gate_daily(client: &Client, pair: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {
+    // Walk forward from an early `from` so we capture full listing history.
+    let mut out = Vec::new();
+    let mut from: i64 = 1_720_000_000; // ~2024-07; Pearl listed later on Gate
+    let now = chrono::Utc::now().timestamp();
+    for _ in 0..100 {
+        if from >= now {
+            break;
+        }
+        let url = format!(
+            "{GATE}/spot/candlesticks?currency_pair={pair}&interval=1d&limit=1000&from={from}"
+        );
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("gate {pair}: {body}");
+        }
+        let rows: Vec<Value> = resp.json().await?;
+        if rows.is_empty() {
+            // jump ahead a month and retry a few times
+            from += 30 * 86_400;
+            continue;
+        }
+        let mut newest = 0_i64;
+        for row in &rows {
+            let arr = row.as_array().context("gate row")?;
+            // [t, quote_vol, close, high, low, open, base_vol, ...]
+            let ts: i64 = match &arr[0] {
+                Value::String(s) => s.parse()?,
+                Value::Number(n) => n.as_i64().unwrap_or(0),
+                _ => 0,
+            };
+            let close: f64 = match &arr[2] {
+                Value::String(s) => s.parse()?,
+                Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            let vol: f64 = match arr.get(1) {
+                Some(Value::String(s)) => s.parse().unwrap_or(0.0),
+                Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            if ts > 0 && close > 0.0 {
+                out.push(PricePoint {
+                    ts,
+                    price_usd: close,
+                    market_cap: None,
+                    volume: Some(vol),
+                });
+                newest = newest.max(ts);
+            }
+        }
+        let next = newest + 86_400;
+        if rows.len() < 1000 || next <= from {
+            break;
+        }
+        from = next;
+        tokio::time::sleep(Duration::from_millis(delay_ms.min(250))).await;
+    }
+    Ok(dedupe_days(out))
+}
+
+async fn coingecko_daily(client: &Client, id: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {
+    // Public CG is capped ~365d now.
+    let url = format!("{CG_BASE}/coins/{id}/market_chart?vs_currency=usd&days=365");
     let chart: MarketChart = get_json_retry(client, &url, delay_ms).await?;
     Ok(chart_to_points(chart))
 }
@@ -203,17 +452,17 @@ async fn get_json_retry<T: for<'de> Deserialize<'de>>(
         let resp = client.get(url).send().await.context("http send")?;
         let status = resp.status();
         if status.as_u16() == 429 {
-            let wait = delay_ms.saturating_mul(attempt as u64).max(5_000);
+            let wait = delay_ms.saturating_mul(attempt as u64).max(10_000);
             warn!("rate limited, sleeping {wait}ms");
             tokio::time::sleep(Duration::from_millis(wait)).await;
-            if attempt > 8 {
+            if attempt > 6 {
                 bail!("rate limited too many times for {url}");
             }
             continue;
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            if attempt < 4 {
+            if attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(delay_ms * attempt as u64)).await;
                 continue;
             }
@@ -240,8 +489,6 @@ fn chart_to_points(chart: MarketChart) -> Vec<PricePoint> {
             vols.insert(day, row[1]);
         }
     }
-
-    // Collapse intraday duplicates to one bar per UTC day (last wins).
     let mut by_day: HashMap<i64, f64> = HashMap::new();
     for row in chart.prices {
         let day = (row[0] as i64) / 1000 / 86_400 * 86_400;
@@ -259,4 +506,22 @@ fn chart_to_points(chart: MarketChart) -> Vec<PricePoint> {
             volume: vols.get(&ts).copied(),
         })
         .collect()
+}
+
+fn dedupe_days(mut points: Vec<PricePoint>) -> Vec<PricePoint> {
+    points.sort_by_key(|p| p.ts);
+    let mut map: HashMap<i64, PricePoint> = HashMap::new();
+    for p in points {
+        let day = p.ts / 86_400 * 86_400;
+        map.insert(
+            day,
+            PricePoint {
+                ts: day,
+                ..p
+            },
+        );
+    }
+    let mut days: Vec<i64> = map.keys().copied().collect();
+    days.sort_unstable();
+    days.into_iter().map(|d| map[&d].clone()).collect()
 }

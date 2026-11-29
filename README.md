@@ -4,7 +4,7 @@ Research engine for **which cryptos behave like money**: high CAGR, contained dr
 
 ## What it does
 
-1. **Ingest** — async CoinGecko `days=max` history into SQLite (curated money/privacy set + top market-cap + **Pearl**).
+1. **Ingest** — async deep daily history into SQLite via **Binance klines** (multi-year), **Gate.io** for **Pearl**, curated money/privacy set + top USDT universe.
 2. **Primitives** — daily USD bars, log returns, rolling vol, underwater equity, DCA paths, cached `metrics_daily`.
 3. **Score** — Calmar-first ranking (`CAGR / |max drawdown|`), with CAGR, DD, and vol components.
 4. **Regime** — SMA trend + 90d momentum + DD context + vol → `BUY` / `HOLD` / `SELL`.
@@ -16,8 +16,10 @@ Research engine for **which cryptos behave like money**: high CAGR, contained dr
 ```bash
 cargo build --release
 
-# curated money/sov set + top 100 by mcap (rate-limited)
-cargo run --release -- fetch --top 100
+# curated money/sov set + top 200 Binance USDT bases (deep history)
+cargo run --release -- fetch --top 200
+# curated only (BTC, ZEC, Pearl, …)
+cargo run --release -- fetch --curated-only
 
 # Calmar / CAGR table (Pearl called out if present)
 cargo run --release -- rank --chart
