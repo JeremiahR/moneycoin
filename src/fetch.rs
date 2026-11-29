@@ -25,9 +25,11 @@ const CG_BASE: &str = "https://api.coingecko.com/api/v3";
 #[derive(Debug, Deserialize)]
 struct BinanceSymbol {
     #[allow(dead_code)]
-    symbol: String, // keep for serde
+    symbol: String,
     status: String,
+    #[serde(rename = "baseAsset")]
     base_asset: String,
+    #[serde(rename = "quoteAsset")]
     quote_asset: String,
 }
 
@@ -78,7 +80,7 @@ impl Fetcher {
         Ok(())
     }
 
-    /// Discover tradable Binance USDT spot pairs and upsert (deep history available).
+    /// Discover tradable Binance USDT spot pairs by 24h quote volume (deep history).
     pub async fn discover_binance_usdt(&self, limit: usize) -> Result<usize> {
         let info: BinanceExchangeInfo = self
             .client
@@ -89,16 +91,48 @@ impl Fetcher {
             .json()
             .await?;
 
+        let tickers: Vec<Value> = self
+            .client
+            .get(format!("{BINANCE}/api/v3/ticker/24hr"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut vol: HashMap<String, f64> = HashMap::new();
+        for t in tickers {
+            let sym = t.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            if let Ok(q) = t
+                .get("quoteVolume")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .parse::<f64>()
+            {
+                vol.insert(sym.to_string(), q);
+            }
+        }
+
         let curated_sym: HashSet<String> = CURATED.iter().map(|c| c.symbol.to_string()).collect();
         let mut pairs: Vec<_> = info
             .symbols
             .into_iter()
             .filter(|s| {
-                s.quote_asset == "USDT" && s.status == "TRADING" && !s.base_asset.contains("UP")
+                s.quote_asset == "USDT"
+                    && s.status == "TRADING"
+                    && !s.base_asset.contains("UP")
+                    && !s.base_asset.contains("DOWN")
+                    && !crate::analytics::money::looks_like_tokenized_equity(&s.base_asset)
             })
             .collect();
-        // Prefer curated symbols first
-        pairs.sort_by_key(|s| (!curated_sym.contains(&s.base_asset), s.base_asset.clone()));
+        pairs.sort_by(|a, b| {
+            let ca = curated_sym.contains(&a.base_asset);
+            let cb = curated_sym.contains(&b.base_asset);
+            cb.cmp(&ca).then_with(|| {
+                let va = vol.get(&a.symbol).copied().unwrap_or(0.0);
+                let vb = vol.get(&b.symbol).copied().unwrap_or(0.0);
+                vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
 
         let mut added = 0usize;
         let db = self.db.lock().await;
@@ -123,7 +157,7 @@ impl Fetcher {
             db.upsert_coin(&cg, &base, &base, category)?;
             added += 1;
         }
-        info!("discovered/upserted {added} Binance USDT bases");
+        info!("discovered/upserted {added} Binance USDT bases (volume-ranked)");
         Ok(added)
     }
 

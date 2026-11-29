@@ -3,7 +3,7 @@
 //! Select high-CAGR / contained-DD names, skip SELL regimes, tilt to BUY,
 //! equal-weight backtest as a research baseline.
 
-use crate::analytics::money::score_coin;
+use crate::analytics::money::{looks_like_tokenized_equity, score_coin_min_years};
 use crate::analytics::regime::{classify, Action};
 use crate::analytics::MoneyScore;
 use crate::db::{Coin, Db, PricePoint};
@@ -18,6 +18,8 @@ pub struct FundConfig {
     pub max_abs_drawdown: f64,
     pub top_n: usize,
     pub exclude_stables: bool,
+    /// Require this much price history before eligibility
+    pub min_years: f64,
 }
 
 impl Default for FundConfig {
@@ -28,6 +30,7 @@ impl Default for FundConfig {
             max_abs_drawdown: 0.90,
             top_n: 8,
             exclude_stables: true,
+            min_years: 2.0,
         }
     }
 }
@@ -71,8 +74,11 @@ pub fn build_fund(db: &Db, cfg: &FundConfig) -> Result<FundSnapshot> {
         if cfg.exclude_stables && coin.category == "stable" {
             continue;
         }
+        if looks_like_tokenized_equity(&coin.symbol) {
+            continue;
+        }
         let prices = db.prices_for(coin.id)?;
-        let Some(ms) = score_coin(&coin, &prices, cfg.dca_amount) else {
+        let Some(ms) = score_coin_min_years(&coin, &prices, cfg.dca_amount, cfg.min_years) else {
             continue;
         };
         if ms.cagr.price_cagr < cfg.min_cagr {
@@ -82,13 +88,23 @@ pub fn build_fund(db: &Db, cfg: &FundConfig) -> Result<FundSnapshot> {
             continue;
         }
         let action = classify(&prices).map(|r| r.action).unwrap_or(Action::Hold);
-        if action == Action::Sell {
-            continue;
-        }
         eligible.push((ms, action));
     }
 
-    eligible.sort_by(|a, b| {
+    // Prefer non-SELL names; if the tape is risk-off and everything is SELL,
+    // still surface the Calmar leaders so the book isn't empty.
+    let mut active: Vec<(MoneyScore, Action)> = eligible
+        .iter()
+        .filter(|(_, a)| *a != Action::Sell)
+        .cloned()
+        .collect();
+    let mut notes_extra = String::new();
+    if active.is_empty() {
+        active = eligible.clone();
+        notes_extra = " (all candidates in SELL — showing leaders anyway; size down)".into();
+    }
+
+    active.sort_by(|a, b| {
         b.0.cagr
             .calmar
             .partial_cmp(&a.0.cagr.calmar)
@@ -100,9 +116,9 @@ pub fn build_fund(db: &Db, cfg: &FundConfig) -> Result<FundSnapshot> {
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
     });
-    eligible.truncate(cfg.top_n);
+    active.truncate(cfg.top_n);
 
-    if eligible.is_empty() {
+    if active.is_empty() {
         return Ok(FundSnapshot {
             members: vec![],
             expected_cagr: 0.0,
@@ -111,19 +127,20 @@ pub fn build_fund(db: &Db, cfg: &FundConfig) -> Result<FundSnapshot> {
         });
     }
 
-    let n = eligible.len() as f64;
-    let mut raw: Vec<f64> = eligible
+    let n = active.len() as f64;
+    let mut raw: Vec<f64> = active
         .iter()
         .map(|(_, act)| match act {
             Action::Buy => 1.35,
             Action::Hold => 1.0,
-            Action::Sell => 0.0,
+            Action::Sell => 0.35, // keep a stub weight if forced into risk-off book
         })
         .collect();
     let sum: f64 = raw.iter().sum::<f64>().max(1e-9);
     for w in &mut raw {
         *w /= sum;
     }
+    let eligible = active;
 
     let members: Vec<FundMember> = eligible
         .into_iter()
@@ -146,7 +163,7 @@ pub fn build_fund(db: &Db, cfg: &FundConfig) -> Result<FundSnapshot> {
 
     Ok(FundSnapshot {
         notes: format!(
-            "top {} by Calmar (CAGR/|DD|); BUY tilt; skip SELL; n={n}",
+            "top {} by Calmar (CAGR/|DD|); BUY tilt; prefer non-SELL; n={n}{notes_extra}",
             cfg.top_n
         ),
         members,
@@ -166,7 +183,10 @@ pub fn backtest_equal_weight(
             if cfg.exclude_stables && c.category == "stable" {
                 return false;
             }
-            let Some(ms) = score_coin(c, px, cfg.dca_amount) else {
+            if looks_like_tokenized_equity(&c.symbol) {
+                return false;
+            }
+            let Some(ms) = score_coin_min_years(c, px, cfg.dca_amount, cfg.min_years) else {
                 return false;
             };
             ms.cagr.price_cagr >= cfg.min_cagr
@@ -175,8 +195,10 @@ pub fn backtest_equal_weight(
         .collect();
 
     filtered.sort_by(|a, b| {
-        let sa = score_coin(&a.0, &a.1, cfg.dca_amount).map(|s| s.cagr.calmar);
-        let sb = score_coin(&b.0, &b.1, cfg.dca_amount).map(|s| s.cagr.calmar);
+        let sa = score_coin_min_years(&a.0, &a.1, cfg.dca_amount, cfg.min_years)
+            .map(|s| s.cagr.calmar);
+        let sb = score_coin_min_years(&b.0, &b.1, cfg.dca_amount, cfg.min_years)
+            .map(|s| s.cagr.calmar);
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
     });
     filtered.truncate(cfg.top_n);

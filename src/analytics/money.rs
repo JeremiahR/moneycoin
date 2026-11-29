@@ -27,6 +27,15 @@ pub struct ScoreParts {
 }
 
 pub fn score_coin(coin: &Coin, prices: &[PricePoint], dca_amount: f64) -> Option<MoneyScore> {
+    score_coin_min_years(coin, prices, dca_amount, 0.0)
+}
+
+pub fn score_coin_min_years(
+    coin: &Coin,
+    prices: &[PricePoint],
+    dca_amount: f64,
+    min_years: f64,
+) -> Option<MoneyScore> {
     if prices.len() < 30 {
         return None;
     }
@@ -47,6 +56,9 @@ pub fn score_coin(coin: &Coin, prices: &[PricePoint], dca_amount: f64) -> Option
     let vol = m.vol_summary.full_sample_ann_vol.max(0.0);
     let vol_score = 1.0 / (1.0 + vol);
     let years = cagr.years;
+    if years < min_years {
+        return None;
+    }
     let history_score = (years / (years + 2.0)).clamp(0.0, 1.0);
 
     // Primary interest: good CAGR + minimal drawdowns
@@ -75,11 +87,23 @@ pub fn score_coin(coin: &Coin, prices: &[PricePoint], dca_amount: f64) -> Option
 }
 
 pub fn rank_money_likeness(db: &Db, dca_amount: f64) -> anyhow::Result<Vec<MoneyScore>> {
+    rank_money_likeness_min_years(db, dca_amount, 1.0)
+}
+
+pub fn rank_money_likeness_min_years(
+    db: &Db,
+    dca_amount: f64,
+    min_years: f64,
+) -> anyhow::Result<Vec<MoneyScore>> {
     let coins = db.list_coins()?;
     let mut scores = Vec::new();
     for coin in coins {
+        // Skip obvious non-crypto wrappers (Binance tokenized equities end in B + ticker)
+        if looks_like_tokenized_equity(&coin.symbol) {
+            continue;
+        }
         let prices = db.prices_for(coin.id)?;
-        if let Some(s) = score_coin(&coin, &prices, dca_amount) {
+        if let Some(s) = score_coin_min_years(&coin, &prices, dca_amount, min_years) {
             scores.push(s);
         }
     }
@@ -102,4 +126,28 @@ pub fn rank_money_likeness(db: &Db, dca_amount: f64) -> anyhow::Result<Vec<Money
             )
     });
     Ok(scores)
+}
+
+/// Binance lists tokenized equities as e.g. AAPLB / AMZNB / COINB.
+pub fn looks_like_tokenized_equity(symbol: &str) -> bool {
+    let s = symbol.to_uppercase();
+    if s.starts_with("1000")
+        || s.ends_with("UP")
+        || s.ends_with("DOWN")
+        || s.ends_with("BULL")
+        || s.ends_with("BEAR")
+    {
+        return true;
+    }
+    const KEEP: &[&str] = &[
+        "BNB", "BCH", "BSV", "BTT", "BNT", "BAT", "BAND", "BEL", "BLUR", "BICO", "BOME", "BONK",
+        "BB", "BARD", "BANK", "BABY", "BIO", "BMT", "BFUSD", "BNSOL", "BTTC", "WBTC",
+    ];
+    if KEEP.iter().any(|k| *k == s) {
+        return false;
+    }
+    // Heuristic: alphabetic ticker ending in B with short stem → equity wrapper
+    s.len() >= 4
+        && s.ends_with('B')
+        && s.chars().all(|c| c.is_ascii_alphabetic())
 }

@@ -10,7 +10,10 @@ mod volatility;
 
 pub use dca::{dca_series, DcaPoint, DcaSummary};
 pub use drawdown::{drawdown_series, DrawdownPoint, DrawdownSummary};
-pub use money::{rank_money_likeness, score_coin, MoneyScore};
+pub use money::{
+    looks_like_tokenized_equity, rank_money_likeness, rank_money_likeness_min_years, score_coin,
+    score_coin_min_years, MoneyScore,
+};
 pub use volatility::{volatility_series, VolPoint, VolSummary};
 
 use crate::db::PricePoint;

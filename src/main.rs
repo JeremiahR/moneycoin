@@ -5,7 +5,8 @@ use moneycoin::analytics::fund::{
     backtest_equal_weight, build_fund, load_all_series, FundConfig,
 };
 use moneycoin::analytics::regime::{classify, regime_series};
-use moneycoin::analytics::{compute_all, pack_metrics_rows, rank_money_likeness, score_coin};
+use moneycoin::analytics::money::rank_money_likeness_min_years;
+use moneycoin::analytics::{compute_all, pack_metrics_rows, score_coin};
 use moneycoin::chart::{
     chart_dca, chart_drawdown, chart_fund_equity, chart_money_rank, chart_regime,
     chart_volatility, default_chart_path,
@@ -58,6 +59,9 @@ enum Command {
         dca: f64,
         #[arg(long, default_value_t = 30)]
         limit: usize,
+        /// Minimum years of price history (filters short-lived junk)
+        #[arg(long, default_value_t = 2.0)]
+        min_years: f64,
         /// Write ranking PNG
         #[arg(long)]
         chart: bool,
@@ -166,9 +170,14 @@ async fn main() -> Result<()> {
                 println!("{}: {} metric rows", coin.symbol, rows.len());
             }
         }
-        Command::Rank { dca, limit, chart } => {
+        Command::Rank {
+            dca,
+            limit,
+            min_years,
+            chart,
+        } => {
             let db = Db::open(&cli.db)?;
-            let scores = rank_money_likeness(&db, dca)?;
+            let scores = rank_money_likeness_min_years(&db, dca, min_years)?;
             println!(
                 "{:<4} {:<8} {:>8} {:>8} {:>8} {:>8} {:>7} {}",
                 "#", "SYM", "CAGR", "MaxDD", "Calmar", "Vol", "Score", "Cat"
@@ -375,7 +384,7 @@ async fn main() -> Result<()> {
                 chart_regime(&c.symbol, &reg, default_chart_path("regime", &c.symbol))?;
                 println!("charts: {}", c.symbol);
             }
-            let scores = rank_money_likeness(&db, dca)?;
+            let scores = rank_money_likeness_min_years(&db, dca, 2.0)?;
             chart_money_rank(&scores, "charts/rank_calmar.png")?;
             let cfg = FundConfig::default();
             let snap = build_fund(&db, &cfg)?;
