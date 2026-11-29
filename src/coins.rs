@@ -1,4 +1,5 @@
-//! Curated coin universe — money / store-of-value focused, plus majors and Pearl.
+//! Curated money / store-of-value universe (+ Pearl).
+//! Categories: money | privacy | commodity | pow | major | stable | other
 
 use serde::{Deserialize, Serialize};
 
@@ -7,291 +8,152 @@ pub struct CoinDef {
     pub coingecko_id: &'static str,
     pub symbol: &'static str,
     pub name: &'static str,
-    /// money / sov / privacy / major / other
+    /// money / privacy / commodity / pow / major / stable / other
     pub category: &'static str,
+    /// Preferred Gate pair base (if different), else symbol
+    pub gate_base: Option<&'static str>,
+    /// Preferred Kraken OHLC pair altname, if known
+    pub kraken_pair: Option<&'static str>,
 }
 
-/// Hard-coded money-like and high-signal coins. Pearl is included explicitly.
+macro_rules! c {
+    ($id:expr, $sym:expr, $name:expr, $cat:expr) => {
+        CoinDef {
+            coingecko_id: $id,
+            symbol: $sym,
+            name: $name,
+            category: $cat,
+            gate_base: None,
+            kraken_pair: None,
+        }
+    };
+    ($id:expr, $sym:expr, $name:expr, $cat:expr, gate=$g:expr) => {
+        CoinDef {
+            coingecko_id: $id,
+            symbol: $sym,
+            name: $name,
+            category: $cat,
+            gate_base: Some($g),
+            kraken_pair: None,
+        }
+    };
+    ($id:expr, $sym:expr, $name:expr, $cat:expr, kraken=$k:expr) => {
+        CoinDef {
+            coingecko_id: $id,
+            symbol: $sym,
+            name: $name,
+            category: $cat,
+            gate_base: None,
+            kraken_pair: Some($k),
+        }
+    };
+    ($id:expr, $sym:expr, $name:expr, $cat:expr, gate=$g:expr, kraken=$k:expr) => {
+        CoinDef {
+            coingecko_id: $id,
+            symbol: $sym,
+            name: $name,
+            category: $cat,
+            gate_base: Some($g),
+            kraken_pair: Some($k),
+        }
+    };
+}
+
+/// Hard money, privacy cash, PoW monetary metals, commodity pegs, Pearl.
 pub const CURATED: &[CoinDef] = &[
-    // Hard money / PoW stores of value
-    CoinDef {
-        coingecko_id: "bitcoin",
-        symbol: "BTC",
-        name: "Bitcoin",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "litecoin",
-        symbol: "LTC",
-        name: "Litecoin",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "bitcoin-cash",
-        symbol: "BCH",
-        name: "Bitcoin Cash",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "bitcoin-cash-sv",
-        symbol: "BSV",
-        name: "Bitcoin SV",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "digibyte",
-        symbol: "DGB",
-        name: "DigiByte",
-        category: "money",
-    },
-    // Privacy / digital cash
-    CoinDef {
-        coingecko_id: "zcash",
-        symbol: "ZEC",
-        name: "Zcash",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "monero",
-        symbol: "XMR",
-        name: "Monero",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "firo",
-        symbol: "FIRO",
-        name: "Firo",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "dash",
-        symbol: "DASH",
-        name: "Dash",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "pirate-chain",
-        symbol: "ARRR",
-        name: "Pirate Chain",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "beam",
-        symbol: "BEAM",
-        name: "Beam",
-        category: "privacy",
-    },
-    CoinDef {
-        coingecko_id: "grin",
-        symbol: "GRIN",
-        name: "Grin",
-        category: "privacy",
-    },
+    // ── Hard money / Bitcoin family ──────────────────────────────────────
+    c!("bitcoin", "BTC", "Bitcoin", "money", kraken = "XBTUSD"),
+    c!("litecoin", "LTC", "Litecoin", "money", kraken = "LTCUSD"),
+    c!("bitcoin-cash", "BCH", "Bitcoin Cash", "money", kraken = "BCHUSD"),
+    c!("bitcoin-cash-sv", "BSV", "Bitcoin SV", "money"),
+    c!("bitcoin-gold", "BTG", "Bitcoin Gold", "money"),
+    c!("ecash", "XEC", "eCash", "money"),
+    c!("digibyte", "DGB", "DigiByte", "money"),
+    c!("dogecoin", "DOGE", "Dogecoin", "money", kraken = "XDGUSD"),
+    c!("syscoin", "SYS", "Syscoin", "money"),
+    c!("peercoin", "PPC", "Peercoin", "money"),
+    c!("namecoin", "NMC", "Namecoin", "money"),
+    c!("vertcoin", "VTC", "Vertcoin", "money"),
+    c!("feathercoin", "FTC", "Feathercoin", "money"),
+    c!("ravencoin", "RVN", "Ravencoin", "money"),
+    c!("decred", "DCR", "Decred", "money", kraken = "DCRUSD"),
+    c!("ethereum-classic", "ETC", "Ethereum Classic", "money", kraken = "ETCUSD"),
+    c!("kaspa", "KAS", "Kaspa", "money", kraken = "KASUSD"),
+    c!("ergo", "ERG", "Ergo", "money"),
+    c!("nervos-network", "CKB", "Nervos", "money"),
+    c!("kadena", "KDA", "Kadena", "pow"),
+    c!("flux", "FLUX", "Flux", "pow", kraken = "FLUXUSD"),
+    c!("alephium", "ALPH", "Alephium", "pow", kraken = "ALPHUSD"),
+    c!("siacoin", "SC", "Siacoin", "pow"),
+    c!("handshake", "HNS", "Handshake", "pow"),
+    c!("radiant", "RXD", "Radiant", "money"),
+    c!("bellscoin", "BELLS", "Bellscoin", "money"),
+    c!("quai-network", "QUAI", "Quai", "pow", kraken = "QUAIUSD"),
+    c!("komodo", "KMD", "Komodo", "pow"),
+    c!("nexa", "NEXA", "Nexa", "money"),
     // Pearl (user-requested)
-    CoinDef {
-        coingecko_id: "pearl-2",
-        symbol: "PEARL",
-        name: "Pearl",
-        category: "money",
-    },
-    // Gold-like / commodity pegs
-    CoinDef {
-        coingecko_id: "pax-gold",
-        symbol: "PAXG",
-        name: "PAX Gold",
-        category: "commodity",
-    },
-    CoinDef {
-        coingecko_id: "tether-gold",
-        symbol: "XAUT",
-        name: "Tether Gold",
-        category: "commodity",
-    },
-    // Majors for comparison
-    CoinDef {
-        coingecko_id: "ethereum",
-        symbol: "ETH",
-        name: "Ethereum",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "solana",
-        symbol: "SOL",
-        name: "Solana",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "ripple",
-        symbol: "XRP",
-        name: "XRP",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "cardano",
-        symbol: "ADA",
-        name: "Cardano",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "dogecoin",
-        symbol: "DOGE",
-        name: "Dogecoin",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "tron",
-        symbol: "TRX",
-        name: "TRON",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "avalanche-2",
-        symbol: "AVAX",
-        name: "Avalanche",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "chainlink",
-        symbol: "LINK",
-        name: "Chainlink",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "polkadot",
-        symbol: "DOT",
-        name: "Polkadot",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "cosmos",
-        symbol: "ATOM",
-        name: "Cosmos",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "near",
-        symbol: "NEAR",
-        name: "NEAR Protocol",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "stellar",
-        symbol: "XLM",
-        name: "Stellar",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "hedera-hashgraph",
-        symbol: "HBAR",
-        name: "Hedera",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "internet-computer",
-        symbol: "ICP",
-        name: "Internet Computer",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "filecoin",
-        symbol: "FIL",
-        name: "Filecoin",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "uniswap",
-        symbol: "UNI",
-        name: "Uniswap",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "aave",
-        symbol: "AAVE",
-        name: "Aave",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "maker",
-        symbol: "MKR",
-        name: "Maker",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "the-open-network",
-        symbol: "TON",
-        name: "Toncoin",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "sui",
-        symbol: "SUI",
-        name: "Sui",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "aptos",
-        symbol: "APT",
-        name: "Aptos",
-        category: "major",
-    },
-    CoinDef {
-        coingecko_id: "kaspa",
-        symbol: "KAS",
-        name: "Kaspa",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "ethereum-classic",
-        symbol: "ETC",
-        name: "Ethereum Classic",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "ravencoin",
-        symbol: "RVN",
-        name: "Ravencoin",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "ergo",
-        symbol: "ERG",
-        name: "Ergo",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "nervos-network",
-        symbol: "CKB",
-        name: "Nervos",
-        category: "money",
-    },
-    CoinDef {
-        coingecko_id: "decred",
-        symbol: "DCR",
-        name: "Decred",
-        category: "money",
-    },
-    // Stablecoins as baseline (should dominate "money-like" on vol/drawdown)
-    CoinDef {
-        coingecko_id: "tether",
-        symbol: "USDT",
-        name: "Tether",
-        category: "stable",
-    },
-    CoinDef {
-        coingecko_id: "usd-coin",
-        symbol: "USDC",
-        name: "USD Coin",
-        category: "stable",
-    },
-    CoinDef {
-        coingecko_id: "dai",
-        symbol: "DAI",
-        name: "Dai",
-        category: "stable",
-    },
+    c!("pearl-2", "PEARL", "Pearl", "money", kraken = "PEARLUSD"),
+    // ── Privacy / digital cash ───────────────────────────────────────────
+    c!("zcash", "ZEC", "Zcash", "privacy", kraken = "ZECUSD"),
+    c!("monero", "XMR", "Monero", "privacy", kraken = "XMRUSD"),
+    c!("firo", "FIRO", "Firo", "privacy"),
+    c!("dash", "DASH", "Dash", "privacy", kraken = "DASHUSD"),
+    c!("pirate-chain", "ARRR", "Pirate Chain", "privacy"),
+    c!("beam", "BEAM", "Beam", "privacy", kraken = "BEAMUSD"),
+    c!("grin", "GRIN", "Grin", "privacy"),
+    c!("horizen", "ZEN", "Horizen", "privacy"),
+    c!("verge", "XVG", "Verge", "privacy"),
+    c!("pivx", "PIVX", "PIVX", "privacy"),
+    c!("oxen", "OXEN", "Oxen", "privacy"),
+    c!("haven", "XHV", "Haven", "privacy"),
+    c!("zano", "ZANO", "Zano", "privacy"),
+    c!("zephyr-protocol", "ZEPH", "Zephyr", "privacy"),
+    c!("epic-cash", "EPIC", "Epic Cash", "privacy"),
+    c!("mimblewimblecoin", "MWC", "MimbleWimbleCoin", "privacy"),
+    c!("iron-fish", "IRON", "Iron Fish", "privacy"),
+    // ── Commodity / metal pegs ───────────────────────────────────────────
+    c!("pax-gold", "PAXG", "PAX Gold", "commodity", kraken = "PAXGUSD"),
+    c!("tether-gold", "XAUT", "Tether Gold", "commodity", kraken = "XAUTUSD"),
+    // ── Majors (benchmark / liquidity, not pure SOV) ─────────────────────
+    c!("ethereum", "ETH", "Ethereum", "major", kraken = "XETHZUSD"),
+    c!("solana", "SOL", "Solana", "major", kraken = "SOLUSD"),
+    c!("ripple", "XRP", "XRP", "major", kraken = "XXRPZUSD"),
+    c!("binancecoin", "BNB", "BNB", "major", kraken = "BNBUSD"),
+    c!("tron", "TRX", "TRON", "major"),
+    c!("cardano", "ADA", "Cardano", "major", kraken = "ADAUSD"),
+    c!("avalanche-2", "AVAX", "Avalanche", "major", kraken = "AVAXUSD"),
+    c!("chainlink", "LINK", "Chainlink", "major", kraken = "LINKUSD"),
+    c!("polkadot", "DOT", "Polkadot", "major", kraken = "DOTUSD"),
+    c!("cosmos", "ATOM", "Cosmos", "major", kraken = "ATOMUSD"),
+    c!("near", "NEAR", "NEAR Protocol", "major", kraken = "NEARUSD"),
+    c!("stellar", "XLM", "Stellar", "major", kraken = "XXLMZUSD"),
+    c!("hedera-hashgraph", "HBAR", "Hedera", "major", kraken = "HBARUSD"),
+    c!("internet-computer", "ICP", "Internet Computer", "major", kraken = "ICPUSD"),
+    c!("the-open-network", "TON", "Toncoin", "major", kraken = "TONUSD"),
+    c!("sui", "SUI", "Sui", "major", kraken = "SUIUSD"),
+    c!("aptos", "APT", "Aptos", "major", kraken = "APTUSD"),
+    c!("stacks", "STX", "Stacks", "major", kraken = "STXUSD"),
+    c!("algorand", "ALGO", "Algorand", "major", kraken = "ALGOUSD"),
+    c!("wrapped-bitcoin", "WBTC", "Wrapped Bitcoin", "money", kraken = "WBTCUSD"),
+    // ── Stables (baseline / cash sleeve) ─────────────────────────────────
+    c!("tether", "USDT", "Tether", "stable"),
+    c!("usd-coin", "USDC", "USD Coin", "stable", kraken = "USDCUSD"),
+    c!("dai", "DAI", "Dai", "stable", kraken = "DAIUSD"),
 ];
 
 pub fn curated_by_symbol(symbol: &str) -> Option<&'static CoinDef> {
     let s = symbol.to_uppercase();
     CURATED.iter().find(|c| c.symbol == s)
+}
+
+pub fn is_sov_category(cat: &str) -> bool {
+    matches!(cat, "money" | "privacy" | "commodity" | "pow")
+}
+
+pub fn sov_symbols() -> Vec<&'static str> {
+    CURATED
+        .iter()
+        .filter(|c| is_sov_category(c.category))
+        .map(|c| c.symbol)
+        .collect()
 }

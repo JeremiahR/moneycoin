@@ -6,6 +6,7 @@ mod drawdown;
 pub mod fund;
 pub mod money;
 pub mod regime;
+pub mod sov_momentum;
 mod volatility;
 
 pub use dca::{dca_series, DcaPoint, DcaSummary};

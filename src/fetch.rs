@@ -20,6 +20,7 @@ use tracing::{info, warn};
 
 const BINANCE: &str = "https://api.binance.com";
 const GATE: &str = "https://api.gateio.ws/api/v4";
+const KRAKEN: &str = "https://api.kraken.com/0/public";
 const CG_BASE: &str = "https://api.coingecko.com/api/v3";
 
 #[derive(Debug, Deserialize)]
@@ -229,7 +230,15 @@ impl Fetcher {
                 let pb = pb.clone();
                 async move {
                     pb.set_message(coin.symbol.clone());
-                    match fetch_coin_history(&client, &coin.symbol, &coin.coingecko_id, delay).await
+                    let def = resolve_coin(&coin.symbol);
+                    match fetch_coin_history(
+                        &client,
+                        &coin.symbol,
+                        &coin.coingecko_id,
+                        def,
+                        delay,
+                    )
+                    .await
                     {
                         Ok(points) if points.is_empty() => {
                             warn!("{}: empty history", coin.symbol);
@@ -279,11 +288,78 @@ impl Fetcher {
             let cg = def
                 .map(|d| d.coingecko_id.to_string())
                 .unwrap_or_else(|| sym.clone());
-            let points = fetch_coin_history(&self.client, &symbol, &cg, self.delay_ms).await?;
+            let points =
+                fetch_coin_history(&self.client, &symbol, &cg, def, self.delay_ms).await?;
             let db = self.db.lock().await;
             db.insert_prices(coin_id, &points)?;
             info!("{symbol}: {} bars", points.len());
         }
+        Ok(())
+    }
+
+    /// Seed + fetch only money / privacy / commodity / pow curated names.
+    pub async fn fetch_sov_universe(&self, concurrency: usize) -> Result<()> {
+        self.seed_curated().await?;
+        let sov_syms: HashSet<String> = CURATED
+            .iter()
+            .filter(|c| crate::coins::is_sov_category(c.category))
+            .map(|c| c.symbol.to_string())
+            .collect();
+        // Drop non-SOV from consideration by fetching only matching DB rows
+        let coins = {
+            let db = self.db.lock().await;
+            db.list_coins()?
+                .into_iter()
+                .filter(|c| sov_syms.contains(&c.symbol))
+                .collect::<Vec<_>>()
+        };
+        info!("fetching {} SOV/money names (multi-venue)", coins.len());
+        let pb = ProgressBar::new(coins.len() as u64);
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
+            )?
+            .progress_chars("=>-"),
+        );
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let delay = self.delay_ms;
+        stream::iter(coins)
+            .for_each_concurrent(concurrency, |coin| {
+                let client = client.clone();
+                let db = db.clone();
+                let pb = pb.clone();
+                async move {
+                    pb.set_message(coin.symbol.clone());
+                    let def = resolve_coin(&coin.symbol);
+                    match fetch_coin_history(
+                        &client,
+                        &coin.symbol,
+                        &coin.coingecko_id,
+                        def,
+                        delay,
+                    )
+                    .await
+                    {
+                        Ok(points) if points.is_empty() => {
+                            warn!("{}: empty history", coin.symbol);
+                        }
+                        Ok(points) => {
+                            let n = points.len();
+                            let guard = db.lock().await;
+                            if let Err(e) = guard.insert_prices(coin.id, &points) {
+                                warn!("{} insert failed: {e:#}", coin.symbol);
+                            } else {
+                                info!("{}: stored {n} bars", coin.symbol);
+                            }
+                        }
+                        Err(e) => warn!("{}: {e:#}", coin.symbol),
+                    }
+                    pb.inc(1);
+                }
+            })
+            .await;
+        pb.finish_with_message("sov done");
         Ok(())
     }
 
@@ -307,51 +383,173 @@ async fn fetch_coin_history(
     client: &Client,
     symbol: &str,
     coingecko_id: &str,
+    def: Option<&CoinDef>,
     delay_ms: u64,
 ) -> Result<Vec<PricePoint>> {
     let sym = symbol.to_uppercase();
+    let mut candidates: Vec<( &'static str, Vec<PricePoint>)> = Vec::new();
 
-    // Pearl: Gate.io has the liquid PEARL_USDT book
-    if sym == "PEARL" || coingecko_id == "pearl-2" {
-        if let Ok(points) = gate_daily(client, "PEARL_USDT", delay_ms).await {
-            if !points.is_empty() {
-                return Ok(points);
-            }
-        }
-    }
-
-    // Binance deep history
-    let pair = format!("{sym}USDT");
-    if let Ok(points) = binance_daily(client, &pair, delay_ms).await {
-        if !points.is_empty() {
-            return Ok(points);
-        }
-    }
-
-    // Alternate quotes
-    for quote in ["USDT", "USD", "BTC", "FDUSD"] {
+    // Binance USDT (deepest for liquid names)
+    for quote in ["USDT", "FDUSD", "USD"] {
         let pair = format!("{sym}{quote}");
-        if let Ok(mut points) = binance_daily(client, &pair, delay_ms).await {
-            if quote == "BTC" {
-                // leave as BTC-priced — skip; we want USD
-                continue;
-            }
-            if !points.is_empty() {
-                // USD* stables ~ USD
-                return Ok(std::mem::take(&mut points));
+        if let Ok(points) = binance_daily(client, &pair, delay_ms).await {
+            if points.len() > 10 {
+                candidates.push(("binance", points));
+                break;
             }
         }
     }
 
-    // CoinGecko 365d fallback
-    match coingecko_daily(client, coingecko_id, delay_ms).await {
-        Ok(points) if !points.is_empty() => Ok(points),
-        Ok(_) => Ok(vec![]),
-        Err(e) => {
-            warn!("{sym}: all sources failed, last cg err: {e:#}");
-            Ok(vec![])
+    // Gate
+    let gate_pair = match def.and_then(|d| d.gate_base) {
+        Some(g) => format!("{g}_USDT"),
+        None => format!("{sym}_USDT"),
+    };
+    if let Ok(points) = gate_daily(client, &gate_pair, delay_ms).await {
+        if points.len() > 10 {
+            candidates.push(("gate", points));
         }
     }
+
+    // Kraken
+    let kraken_pair = def.and_then(|d| d.kraken_pair).map(|s| s.to_string());
+    let kraken_try = kraken_pair
+        .into_iter()
+        .chain([format!("{sym}USD"), format!("{sym}USDT"), format!("X{sym}ZUSD")])
+        .collect::<Vec<_>>();
+    for pair in kraken_try {
+        if let Ok(points) = kraken_daily(client, &pair, delay_ms).await {
+            if points.len() > 10 {
+                candidates.push(("kraken", points));
+                break;
+            }
+        }
+    }
+
+    // CoinGecko 365d last resort
+    if candidates.is_empty() {
+        match coingecko_daily(client, coingecko_id, delay_ms).await {
+            Ok(points) if !points.is_empty() => candidates.push(("coingecko", points)),
+            Ok(_) => {}
+            Err(e) => warn!("{sym}: cg fallback failed: {e:#}"),
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Prefer longest history; fill gaps from secondary sources (keeps volume when present).
+    candidates.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
+    let mut merged = candidates[0].1.clone();
+    let primary = candidates[0].0;
+    for (src, other) in candidates.iter().skip(1) {
+        merged = fill_gaps(merged, other);
+        let _ = src;
+    }
+    info!(
+        "{sym}: primary={primary} bars={} (merged {} venues)",
+        merged.len(),
+        candidates.len()
+    );
+    Ok(dedupe_days(merged))
+}
+
+/// Insert days from `other` that are missing in `base`.
+fn fill_gaps(mut base: Vec<PricePoint>, other: &[PricePoint]) -> Vec<PricePoint> {
+    let have: HashSet<i64> = base.iter().map(|p| p.ts / 86_400 * 86_400).collect();
+    for p in other {
+        let day = p.ts / 86_400 * 86_400;
+        if !have.contains(&day) {
+            base.push(PricePoint {
+                ts: day,
+                price_usd: p.price_usd,
+                market_cap: p.market_cap,
+                volume: p.volume,
+            });
+        }
+    }
+    base.sort_by_key(|p| p.ts);
+    base
+}
+
+async fn kraken_daily(client: &Client, pair: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {
+    let mut out = Vec::new();
+    let mut since: Option<i64> = Some(1_200_000_000); // ~2008
+    for _ in 0..40 {
+        let mut url = format!("{KRAKEN}/OHLC?pair={pair}&interval=1440");
+        if let Some(s) = since {
+            url.push_str(&format!("&since={s}"));
+        }
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            bail!("kraken http {}", resp.status());
+        }
+        let v: Value = resp.json().await?;
+        if let Some(errs) = v.get("error").and_then(|e| e.as_array()) {
+            if !errs.is_empty() {
+                bail!("kraken {pair}: {errs:?}");
+            }
+        }
+        let result = v.get("result").context("kraken result")?;
+        let last = result
+            .get("last")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let key = result
+            .as_object()
+            .context("kraken obj")?
+            .keys()
+            .find(|k| *k != "last")
+            .cloned()
+            .context("kraken pair key")?;
+        let rows = result.get(&key).and_then(|r| r.as_array()).context("rows")?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut newest = 0_i64;
+        for row in rows {
+            let arr = row.as_array().context("row")?;
+            let ts = arr[0].as_i64().unwrap_or(0);
+            let close: f64 = match &arr[4] {
+                Value::String(s) => s.parse().unwrap_or(0.0),
+                Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            let vol: f64 = match arr.get(6) {
+                Some(Value::String(s)) => s.parse().unwrap_or(0.0),
+                Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            // approx quote volume = vol * close
+            if ts > 0 && close > 0.0 {
+                out.push(PricePoint {
+                    ts,
+                    price_usd: close,
+                    market_cap: None,
+                    volume: Some(vol * close),
+                });
+                newest = newest.max(ts);
+            }
+        }
+        if last <= since.unwrap_or(0) || rows.len() < 100 {
+            // advance past newest
+            if newest > 0 {
+                since = Some(newest + 1);
+            }
+            if rows.len() < 100 {
+                break;
+            }
+        } else {
+            since = Some(last);
+        }
+        // safety: stop near now
+        if newest > chrono::Utc::now().timestamp() - 86_400 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms.max(200))).await;
+    }
+    Ok(dedupe_days(out))
 }
 
 async fn binance_daily(client: &Client, pair: &str, delay_ms: u64) -> Result<Vec<PricePoint>> {

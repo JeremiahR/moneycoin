@@ -4,6 +4,9 @@ use clap::{Parser, Subcommand};
 use moneycoin::analytics::fund::{
     backtest_equal_weight, build_fund, load_all_series, FundConfig,
 };
+use moneycoin::analytics::sov_momentum::{
+    backtest_sov_momentum, current_book, SovMomentumConfig,
+};
 use moneycoin::analytics::regime::{classify, regime_series};
 use moneycoin::analytics::money::rank_money_likeness_min_years;
 use moneycoin::analytics::{compute_all, pack_metrics_rows, score_coin};
@@ -35,6 +38,9 @@ enum Command {
         /// Skip discovery (curated only, still includes Pearl via Gate)
         #[arg(long)]
         curated_only: bool,
+        /// Only money / privacy / commodity / pow curated set (multi-venue deep history)
+        #[arg(long)]
+        sov: bool,
         /// Use CoinGecko market-cap list instead of Binance (rate-limited, ~365d)
         #[arg(long)]
         coingecko: bool,
@@ -73,14 +79,21 @@ enum Command {
         #[arg(long)]
         chart: bool,
     },
-    /// Build current fund book + optional equal-weight backtest
+    /// Build current fund book + optional backtest
     Fund {
-        #[arg(long, default_value_t = 8)]
+        /// calmar = static Calmar leaders; sov-momentum = walk-forward SOV strategy
+        #[arg(long, default_value = "sov-momentum")]
+        strategy: String,
+        #[arg(long, default_value_t = 5)]
         top: usize,
         #[arg(long, default_value_t = 0.05)]
         min_cagr: f64,
         #[arg(long, default_value_t = 0.90)]
         max_dd: f64,
+        #[arg(long, default_value_t = 90)]
+        lookback: usize,
+        #[arg(long, default_value_t = 0.40)]
+        vol_target: f64,
         #[arg(long)]
         backtest: bool,
         #[arg(long)]
@@ -115,6 +128,7 @@ async fn main() -> Result<()> {
         Command::Fetch {
             top,
             curated_only,
+            sov,
             coingecko,
             coin,
             delay_ms,
@@ -122,7 +136,12 @@ async fn main() -> Result<()> {
         } => {
             let db = Db::open(&cli.db)?;
             let fetcher = Fetcher::new(db, delay_ms)?;
-            if coin.is_empty() {
+            if !coin.is_empty() {
+                fetcher.seed_curated().await?;
+                fetcher.fetch_symbols(&coin).await?;
+            } else if sov {
+                fetcher.fetch_sov_universe(concurrency).await?;
+            } else {
                 fetcher.seed_curated().await?;
                 if !curated_only {
                     if coingecko {
@@ -132,9 +151,6 @@ async fn main() -> Result<()> {
                     }
                 }
                 fetcher.fetch_all_history(concurrency).await?;
-            } else {
-                fetcher.seed_curated().await?;
-                fetcher.fetch_symbols(&coin).await?;
             }
         }
         Command::Status => {
@@ -254,58 +270,112 @@ async fn main() -> Result<()> {
             }
         }
         Command::Fund {
+            strategy,
             top,
             min_cagr,
             max_dd,
+            lookback,
+            vol_target,
             backtest,
             chart,
         } => {
             let db = Db::open(&cli.db)?;
-            let cfg = FundConfig {
-                top_n: top,
-                min_cagr,
-                max_abs_drawdown: max_dd,
-                ..FundConfig::default()
-            };
-            let snap = build_fund(&db, &cfg)?;
-            println!("{}\n", snap.notes);
-            println!(
-                "{:<8} {:>7} {:>8} {:>8} {:>8} {:>6} {:>7}",
-                "SYM", "Wgt", "CAGR", "MaxDD", "Calmar", "ACT", "Score"
-            );
-            for m in &snap.members {
+            let series = load_all_series(&db)?;
+            if strategy == "sov-momentum" || strategy == "sov" {
+                let cfg = SovMomentumConfig {
+                    top_n: top,
+                    lookback_days: lookback,
+                    vol_target,
+                    ..SovMomentumConfig::default()
+                };
+                let snap = current_book(&series, &cfg);
+                println!("{}\n", snap.notes);
                 println!(
-                    "{:<8} {:>6.1}% {:>7.1}% {:>7.1}% {:>8.2} {:>6} {:>7.3}",
-                    m.score.coin.symbol,
-                    m.weight * 100.0,
-                    m.score.cagr.price_cagr * 100.0,
-                    m.score.drawdown.max_drawdown * 100.0,
-                    m.score.cagr.calmar,
-                    m.regime_action.as_str(),
-                    m.score.score
+                    "{:<8} {:>7} {:>8} {:>6}  cash={:.0}%",
+                    "SYM",
+                    "Wgt",
+                    "Mom/Vol",
+                    "ACT",
+                    snap.cash_weight * 100.0
                 );
-            }
-            println!(
-                "\nBlend CAGR≈{:.1}% | worst member |DD|≈{:.1}%",
-                snap.expected_cagr * 100.0,
-                snap.expected_max_dd * 100.0
-            );
-            if backtest || chart {
-                let series = load_all_series(&db)?;
-                if let Some(bt) = backtest_equal_weight(&series, &cfg) {
+                for m in &snap.members {
                     println!(
-                        "Backtest: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x",
-                        bt.cagr * 100.0,
-                        bt.max_drawdown * 100.0,
-                        bt.calmar,
-                        bt.final_equity
+                        "{:<8} {:>6.1}% {:>8.2} {:>6}",
+                        m.symbol,
+                        m.weight * 100.0,
+                        m.mom_score,
+                        m.action.as_str()
                     );
-                    if chart {
-                        let path = chart_fund_equity(&bt.equity, "charts/fund_equity.png")?;
-                        println!("wrote {}", path.display());
+                }
+                if snap.members.is_empty() {
+                    println!("(flat — cash)");
+                }
+                if backtest || chart {
+                    if let Some(bt) = backtest_sov_momentum(&series, &cfg) {
+                        println!(
+                            "\nWalk-forward: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x | cash-time {:.0}% | rebalances {}",
+                            bt.cagr * 100.0,
+                            bt.max_drawdown * 100.0,
+                            bt.calmar,
+                            bt.final_equity,
+                            bt.time_in_cash * 100.0,
+                            bt.rebalances
+                        );
+                        if chart {
+                            let path =
+                                chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
+                            println!("wrote {}", path.display());
+                        }
+                    } else {
+                        println!("Backtest: insufficient SOV history");
                     }
-                } else {
-                    println!("Backtest: insufficient overlapping history");
+                }
+            } else {
+                let cfg = FundConfig {
+                    top_n: top,
+                    min_cagr,
+                    max_abs_drawdown: max_dd,
+                    ..FundConfig::default()
+                };
+                let snap = build_fund(&db, &cfg)?;
+                println!("{}\n", snap.notes);
+                println!(
+                    "{:<8} {:>7} {:>8} {:>8} {:>8} {:>6} {:>7}",
+                    "SYM", "Wgt", "CAGR", "MaxDD", "Calmar", "ACT", "Score"
+                );
+                for m in &snap.members {
+                    println!(
+                        "{:<8} {:>6.1}% {:>7.1}% {:>7.1}% {:>8.2} {:>6} {:>7.3}",
+                        m.score.coin.symbol,
+                        m.weight * 100.0,
+                        m.score.cagr.price_cagr * 100.0,
+                        m.score.drawdown.max_drawdown * 100.0,
+                        m.score.cagr.calmar,
+                        m.regime_action.as_str(),
+                        m.score.score
+                    );
+                }
+                println!(
+                    "\nBlend CAGR≈{:.1}% | worst member |DD|≈{:.1}%",
+                    snap.expected_cagr * 100.0,
+                    snap.expected_max_dd * 100.0
+                );
+                if backtest || chart {
+                    if let Some(bt) = backtest_equal_weight(&series, &cfg) {
+                        println!(
+                            "Backtest: CAGR {:.1}% | MaxDD {:.1}% | Calmar {:.2} | final {:.2}x",
+                            bt.cagr * 100.0,
+                            bt.max_drawdown * 100.0,
+                            bt.calmar,
+                            bt.final_equity
+                        );
+                        if chart {
+                            let path = chart_fund_equity(&bt.equity, "charts/fund_equity.png")?;
+                            println!("wrote {}", path.display());
+                        }
+                    } else {
+                        println!("Backtest: insufficient overlapping history");
+                    }
                 }
             }
         }
@@ -386,27 +456,27 @@ async fn main() -> Result<()> {
             }
             let scores = rank_money_likeness_min_years(&db, dca, 2.0)?;
             chart_money_rank(&scores, "charts/rank_calmar.png")?;
-            let cfg = FundConfig::default();
-            let snap = build_fund(&db, &cfg)?;
-            println!("\nFund book:");
+            let series = load_all_series(&db)?;
+            let sm = SovMomentumConfig::default();
+            let snap = current_book(&series, &sm);
+            println!("\nSovMomentum book (cash={:.0}%):", snap.cash_weight * 100.0);
             for m in &snap.members {
                 println!(
-                    "  {} w={:.0}% CAGR={:.1}% DD={:.1}% {}",
-                    m.score.coin.symbol,
+                    "  {} w={:.0}% mom/vol={:.2} {}",
+                    m.symbol,
                     m.weight * 100.0,
-                    m.score.cagr.price_cagr * 100.0,
-                    m.score.drawdown.max_drawdown * 100.0,
-                    m.regime_action.as_str()
+                    m.mom_score,
+                    m.action.as_str()
                 );
             }
-            let series = load_all_series(&db)?;
-            if let Some(bt) = backtest_equal_weight(&series, &cfg) {
-                chart_fund_equity(&bt.equity, "charts/fund_equity.png")?;
+            if let Some(bt) = backtest_sov_momentum(&series, &sm) {
+                chart_fund_equity(&bt.equity, "charts/sov_momentum_equity.png")?;
                 println!(
-                    "Fund backtest CAGR {:.1}% MaxDD {:.1}% Calmar {:.2}",
+                    "SovMomentum CAGR {:.1}% MaxDD {:.1}% Calmar {:.2} cash-time {:.0}%",
                     bt.cagr * 100.0,
                     bt.max_drawdown * 100.0,
-                    bt.calmar
+                    bt.calmar,
+                    bt.time_in_cash * 100.0
                 );
             }
             println!("rank chart → charts/rank_calmar.png");
